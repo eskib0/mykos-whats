@@ -8,13 +8,15 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_AUTORCC ON)
 
 option(USE_SYSTEM_QT "Forzar el uso de bibliotecas Qt6 del sistema (para empaquetado .deb)" OFF)
+# Qt se localiza con find_package. Si tu Qt no está en rutas del sistema,
+# indica dónde está sin tocar este fichero, por ejemplo:
+#   cmake .. -DCMAKE_PREFIX_PATH=/ruta/a/Qt/6.x/gcc_64
+# o define la variable de entorno QT_ROOT con esa misma ruta.
 if(NOT USE_SYSTEM_QT)
     if(DEFINED ENV{QT_ROOT} AND EXISTS "$ENV{QT_ROOT}")
         list(PREPEND CMAKE_PREFIX_PATH "$ENV{QT_ROOT}")
     elseif(DEFINED QT_ROOT AND EXISTS "${QT_ROOT}")
         list(PREPEND CMAKE_PREFIX_PATH "${QT_ROOT}")
-    elseif(EXISTS "/home/ruben/Qt/6.11.3/gcc_64")
-        list(PREPEND CMAKE_PREFIX_PATH "/home/ruben/Qt/6.11.3/gcc_64")
     endif()
 endif()
 
@@ -66,6 +68,11 @@ if(WIN32)
     set_target_properties(MyKOS-Whats PROPERTIES WIN32_EXECUTABLE TRUE)
 endif()
 
+# Versión única: la de project() alimenta CPack y el diálogo «Acerca de»
+target_compile_definitions(MyKOS-Whats PRIVATE
+    MYKOS_WHATS_VERSION="${PROJECT_VERSION}"
+)
+
 target_link_libraries(MyKOS-Whats PRIVATE
     Qt::Core
     Qt::Gui
@@ -89,7 +96,7 @@ install(FILES resources/icons/mykos-whats.png
 # Empaquetado CPack oficial
 set(CPACK_PACKAGE_NAME "mykos-whats")
 set(CPACK_PACKAGE_VENDOR "MyKOS")
-set(CPACK_PACKAGE_VERSION "1.0.0")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "WhatsApp Web nativo con pantalla de bloqueo y tema MyKOS")
 set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/eskib0/mykos-whats")
 set(CPACK_PACKAGE_CONTACT "Ruben <eskib0@github.com>")

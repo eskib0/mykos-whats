@@ -10,9 +10,12 @@
 #include <QDateTime>
 #include <QDebug>
 #include <QDialogButtonBox>
+#include <QDesktopServices>
 #include <QDir>
 #include <QEvent>
 #include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QIcon>
 #include <QInputDialog>
 #include <QKeySequence>
@@ -27,9 +30,11 @@
 #include <QSettings>
 #include <QSpinBox>
 #include <QStackedWidget>
+#include <QStandardPaths>
 #include <QUrl>
 #include <QVariant>
 #include <QWebEngineCookieStore>
+#include <QWebEngineDownloadRequest>
 #include <QWebEngineNotification>
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
 #include <QWebEnginePermission>
@@ -37,6 +42,68 @@
 #include <QWebEngineScript>
 #include <QWebEngineScriptCollection>
 #include <QWebEngineSettings>
+
+namespace {
+
+// Dominios que la vista principal puede cargar: WhatsApp y su CDN de medios
+bool isWhatsAppHost(const QString &host)
+{
+    return host == QStringLiteral("web.whatsapp.com")
+        || host.endsWith(QStringLiteral(".whatsapp.com"))
+        || host == QStringLiteral("whatsapp.com")
+        || host.endsWith(QStringLiteral(".whatsapp.net"));
+}
+
+} // namespace
+
+RestrictedWebPage::RestrictedWebPage(QWebEngineProfile *profile, QObject *parent)
+    : QWebEnginePage(profile, parent)
+{
+}
+
+bool RestrictedWebPage::acceptNavigationRequest(const QUrl &url, NavigationType type, bool isMainFrame)
+{
+    Q_UNUSED(type);
+    // Los subframes (reproductores, vistas previas) no reciben scripts ni
+    // QWebChannel; se dejan pasar para no romper WhatsApp Web.
+    if (!isMainFrame) return true;
+
+    const QString scheme = url.scheme().toLower();
+    // Esquemas internos que WhatsApp usa para medios y descargas blob:
+    if (scheme == QStringLiteral("about") || scheme == QStringLiteral("blob")
+        || scheme == QStringLiteral("data")) {
+        return true;
+    }
+    if ((scheme == QStringLiteral("https") || scheme == QStringLiteral("http"))
+        && isWhatsAppHost(url.host())) {
+        return true;
+    }
+    // Todo lo demás (enlaces externos, mailto:, tel:...) va al sistema,
+    // nunca se carga dentro de la vista con scripts y bridge expuestos.
+    if (scheme == QStringLiteral("https") || scheme == QStringLiteral("http")
+        || scheme == QStringLiteral("mailto") || scheme == QStringLiteral("tel")) {
+        QDesktopServices::openUrl(url);
+    }
+    return false;
+}
+
+QWebEnginePage *RestrictedWebPage::createWindow(WebWindowType type)
+{
+    Q_UNUSED(type);
+    // Ventana nueva (target="_blank" / window.open): página temporal sin
+    // scripts ni bridge que deriva la URL a donde corresponda y se cierra.
+    auto *page = new QWebEnginePage(profile(), this);
+    connect(page, &QWebEnginePage::urlChanged, this, [this, page](const QUrl &url) {
+        if (url.isEmpty() || url.scheme() == QStringLiteral("about")) return;
+        if (isWhatsAppHost(url.host())) {
+            setUrl(url);
+        } else {
+            QDesktopServices::openUrl(url);
+        }
+        page->deleteLater();
+    });
+    return page;
+}
 
 MainWindow::MainWindow(AppLock *lock, QWidget *parent)
     : QMainWindow(parent), m_lock(lock)
@@ -86,7 +153,9 @@ MainWindow::MainWindow(AppLock *lock, QWidget *parent)
     s->setAttribute(QWebEngineSettings::JavascriptCanPaste, true);
     s->setAttribute(QWebEngineSettings::DnsPrefetchEnabled, true);
     s->setAttribute(QWebEngineSettings::ScrollAnimatorEnabled, true);
-    s->setAttribute(QWebEngineSettings::PluginsEnabled, true);
+    // WhatsApp Web no necesita plugins; menos superficie, mejor.
+    // El portapapeles se mantiene: pegar imágenes en chats lo usa.
+    s->setAttribute(QWebEngineSettings::PluginsEnabled, false);
 
     // Inyección de scripts en el perfil antes de la carga de páginas
     const QString basePath = ":/web/scripts/";
@@ -96,25 +165,82 @@ MainWindow::MainWindow(AppLock *lock, QWidget *parent)
     registerScript("file-drop", basePath + "file-drop.js", QWebEngineScript::DocumentReady);
     registerScript("connection-watchdog", basePath + "connection-watchdog.js", QWebEngineScript::DocumentReady);
 
-    // WebView
-    m_webView = new QWebEngineView(m_profile, this);
+    // Descargas: sin aceptar la solicitud, Qt WebEngine la rechaza y no
+    // se guarda nada. Diálogo «Guardar como» en la carpeta Descargas,
+    // aviso en bandeja al terminar (sin nombre de fichero si está bloqueada).
+    connect(m_profile, &QWebEngineProfile::downloadRequested, this,
+            [this](QWebEngineDownloadRequest *download) {
+        QString fileName = download->downloadFileName();
+        if (fileName.isEmpty()) fileName = QStringLiteral("descarga");
+        const QString downloadsDir =
+            QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+        const QString suggested = QDir(downloadsDir).filePath(fileName);
+        const QString path = QFileDialog::getSaveFileName(
+            this, QStringLiteral("Guardar archivo"), suggested);
+        if (path.isEmpty()) {
+            download->cancel();
+            return;
+        }
+        const QFileInfo info(path);
+        download->setDownloadDirectory(info.absolutePath());
+        download->setDownloadFileName(info.fileName());
+        connect(download, &QWebEngineDownloadRequest::stateChanged, this,
+                [this, download](QWebEngineDownloadRequest::DownloadState state) {
+            if (!m_trayIcon || !m_trayIcon->isVisible()) return;
+            const bool locked = !m_lock->isUnlocked();
+            if (state == QWebEngineDownloadRequest::DownloadCompleted) {
+                m_trayIcon->showMessage(
+                    QStringLiteral("MyKOS-Whats"),
+                    locked ? QStringLiteral("Descarga completada")
+                           : QStringLiteral("Descarga completada: %1")
+                                 .arg(download->downloadFileName()),
+                    QSystemTrayIcon::Information, 4000);
+            } else if (state == QWebEngineDownloadRequest::DownloadInterrupted) {
+                m_trayIcon->showMessage(
+                    QStringLiteral("MyKOS-Whats"),
+                    QStringLiteral("La descarga no se pudo completar"),
+                    QSystemTrayIcon::Warning, 4000);
+            }
+        });
+        download->accept();
+    });
 
-    // Conceder permisos necesarios para WhatsApp (micrófono para audios, notificaciones de escritorio)
+    // WebView con página confinada a dominios de WhatsApp
+    m_webView = new QWebEngineView(this);
+    m_webView->setPage(new RestrictedWebPage(m_profile, m_webView));
+
+    // Permisos web mínimos y distinguidos: solo micrófono (audios y
+    // llamadas), cámara (videollamadas) y notificaciones, y solo para
+    // WhatsApp. Geolocalización, portapapeles web, fuentes locales, etc.
+    // se deniegan expresamente.
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
     connect(m_webView->page(), &QWebEnginePage::permissionRequested,
             this, [](QWebEnginePermission permission) {
-        const QString host = permission.origin().host();
-        if (host == "web.whatsapp.com" || host.endsWith(".whatsapp.com")) {
+        using PermissionType = QWebEnginePermission::PermissionType;
+        const bool allowedType =
+            permission.permissionType() == PermissionType::MediaAudioCapture
+            || permission.permissionType() == PermissionType::MediaVideoCapture
+            || permission.permissionType() == PermissionType::MediaAudioVideoCapture
+            || permission.permissionType() == PermissionType::Notifications;
+        if (allowedType && isWhatsAppHost(permission.origin().host())) {
             permission.grant();
+        } else {
+            permission.deny();
         }
     });
 #else
     connect(m_webView->page(), &QWebEnginePage::featurePermissionRequested,
             this, [this](const QUrl &securityOrigin, QWebEnginePage::Feature feature) {
-        const QString host = securityOrigin.host();
-        if (host == "web.whatsapp.com" || host.endsWith(".whatsapp.com")) {
-            m_webView->page()->setFeaturePermission(securityOrigin, feature, QWebEnginePage::PermissionGrantedByUser);
-        }
+        const bool allowedFeature =
+            feature == QWebEnginePage::MediaAudioCapture
+            || feature == QWebEnginePage::MediaVideoCapture
+            || feature == QWebEnginePage::MediaAudioVideoCapture
+            || feature == QWebEnginePage::Notifications;
+        const bool grant = allowedFeature && isWhatsAppHost(securityOrigin.host());
+        m_webView->page()->setFeaturePermission(
+            securityOrigin, feature,
+            grant ? QWebEnginePage::PermissionGrantedByUser
+                  : QWebEnginePage::PermissionDeniedByUser);
     });
 #endif
 
@@ -174,6 +300,10 @@ MainWindow::MainWindow(AppLock *lock, QWidget *parent)
     m_stack->addWidget(m_webView);
     setCentralWidget(m_stack);
     refreshLockState();
+    // Si quedaba un bloqueo por intentos de la sesión anterior, se respeta
+    if (!m_lock->isUnlocked() && m_lock->lockoutRemainingSeconds() > 0) {
+        m_overlay->setLockedOut(m_lock->lockoutRemainingSeconds());
+    }
 
     connect(m_webView, &QWebEngineView::loadStarted, [this]() {
         qDebug() << "[MainWindow] Cargando WhatsApp Web...";
@@ -454,27 +584,24 @@ void MainWindow::tryUnlock(const QString &passcode)
 {
     if (m_overlay && m_overlay->isLockedOut()) return;
 
+    // Bloqueo persistente: reiniciar la app no reinicia la cuenta
+    const int remaining = m_lock->lockoutRemainingSeconds();
+    if (remaining > 0) {
+        m_overlay->setLockedOut(remaining);
+        return;
+    }
+
     if (m_lock->verifyPasscode(passcode)) {
-        m_failedAttempts = 0;
+        m_lock->clearFailedAttempts();
         m_lock->unlock();
         refreshLockState();
     } else {
-        m_failedAttempts++;
-        int lockoutSec = 0;
-        if (m_failedAttempts >= 6) {
-            lockoutSec = 30;
-        } else if (m_failedAttempts == 5) {
-            lockoutSec = 15;
-        } else if (m_failedAttempts == 4) {
-            lockoutSec = 5;
-        } else if (m_failedAttempts == 3) {
-            lockoutSec = 2;
-        }
-
+        const int lockoutSec = m_lock->registerFailedAttempt();
         if (lockoutSec > 0) {
             m_overlay->setLockedOut(lockoutSec);
         } else {
-            m_overlay->showError(QString("Contraseña incorrecta (intento %1).").arg(m_failedAttempts));
+            m_overlay->showError(QString("Contraseña incorrecta (intento %1).")
+                                     .arg(m_lock->failedAttempts()));
         }
     }
 }
@@ -511,7 +638,9 @@ void MainWindow::onWebPageLoaded(bool ok)
 
 void MainWindow::checkInactivity()
 {
-    if (!m_lock->isUnlocked()) return;
+    // Sin contraseña no hay nada que bloquear: mostrar la pantalla de
+    // bloqueo solo confundía (cualquier texto desbloqueaba)
+    if (!m_lock->hasPasscode() || !m_lock->isUnlocked()) return;
 
     const qint64 nativeActivity = m_lastNativeActivity;
     m_webView->page()->runJavaScript(
@@ -528,7 +657,7 @@ void MainWindow::checkInactivity()
 
 void MainWindow::triggerInactivityLock()
 {
-    if (!m_lock->isUnlocked()) return;
+    if (!m_lock->hasPasscode() || !m_lock->isUnlocked()) return;
     qDebug() << "[MainWindow] Inactividad detectada, bloqueando...";
     m_lock->lock();
     refreshLockState();
@@ -574,11 +703,20 @@ void MainWindow::openSettingsDialog()
 
 void MainWindow::setPasscode()
 {
+    // Cambiar la contraseña exige la actual, igual que eliminarla:
+    // si no, cualquiera con la app desbloqueada podría dejar fuera al dueño
+    if (m_lock->hasPasscode() && !promptPasscode(m_lock)) return;
+
     bool ok1 = false;
     QString pass1 = QInputDialog::getText(this, "Establecer contraseña",
-                                           "Introduce una nueva contraseña:",
+                                           "Introduce una nueva contraseña (mínimo 8 caracteres):",
                                            QLineEdit::Password, QString(), &ok1);
     if (!ok1 || pass1.isEmpty()) return;
+    if (pass1.size() < 8) {
+        QMessageBox::warning(this, "Error",
+                             "La contraseña debe tener al menos 8 caracteres.");
+        return;
+    }
 
     bool ok2 = false;
     QString pass2 = QInputDialog::getText(this, "Confirmar contraseña",
@@ -616,6 +754,15 @@ void MainWindow::removePasscode()
 
 bool MainWindow::promptPasscode(AppLock *lock)
 {
+    // Mismo límite persistente que la pantalla de bloqueo
+    const int remaining = lock->lockoutRemainingSeconds();
+    if (remaining > 0) {
+        QMessageBox::warning(this, "Bloqueo temporal",
+                             QString("Demasiados intentos fallidos. "
+                                     "Espera %1 segundos.").arg(remaining));
+        return false;
+    }
+
     bool ok = false;
     QString passcode = QInputDialog::getText(this, "Verificar contraseña",
                                               "Introduce tu contraseña actual:",
@@ -624,17 +771,25 @@ bool MainWindow::promptPasscode(AppLock *lock)
 
     bool valid = lock->verifyPasscode(passcode);
     if (valid) {
+        lock->clearFailedAttempts();
         lock->unlock();
         return true;
     }
-    QMessageBox::warning(this, "Error", "Contraseña incorrecta.");
+    const int lockoutSec = lock->registerFailedAttempt();
+    if (lockoutSec > 0) {
+        QMessageBox::warning(this, "Bloqueo temporal",
+                             QString("Contraseña incorrecta. Bloqueo temporal "
+                                     "de %1 segundos.").arg(lockoutSec));
+    } else {
+        QMessageBox::warning(this, "Error", "Contraseña incorrecta.");
+    }
     return false;
 }
 
 void MainWindow::showAboutDialog()
 {
     QMessageBox::about(this, "Acerca de MyKOS-Whats",
-                       "<h3>MyKOS-Whats v1.0.0</h3>"
+                       "<h3>MyKOS-Whats v" MYKOS_WHATS_VERSION "</h3>"
                        "<p>Cliente de escritorio de WhatsApp Web para Linux.</p>"
                        "<p>Construido con Qt 6 y QWebEngine.</p>"
                        "<p>Licencia MIT.</p>");

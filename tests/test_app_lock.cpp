@@ -20,6 +20,7 @@ private slots:
     void testRemovePasscode();
     void testLockAndUnlockSignals();
     void testLegacyMigration();
+    void testPersistentFailedAttempts();
 };
 
 void TestAppLock::initTestCase()
@@ -73,10 +74,10 @@ void TestAppLock::testSetPasscodeAndVerify()
     QVERIFY(!lock.verifyPasscode("ClaveErronea"));
     QVERIFY(!lock.verifyPasscode(""));
 
-    // Comprobar que en QSettings se guardó con 100k iteraciones
+    // Comprobar que en QSettings se guardó con 600k iteraciones (OWASP)
     QSettings settings;
     settings.beginGroup("security");
-    QCOMPARE(settings.value("iterations").toInt(), 100000);
+    QCOMPARE(settings.value("iterations").toInt(), 600000);
     QVERIFY(!settings.value("hash").toByteArray().isEmpty());
     QCOMPARE(settings.value("salt").toByteArray().size(), 16);
     settings.endGroup();
@@ -142,17 +143,39 @@ void TestAppLock::testLegacyMigration()
     // Al cargar, AppLock debe usar el fallback LEGACY_ITERATIONS (10.000)
     AppLock lock;
     QVERIFY(lock.hasPasscode());
-    QVERIFY(lock.verifyPasscode(legacyPass));
     QVERIFY(!lock.verifyPasscode("ClaveIncorrecta"));
+    QVERIFY(lock.verifyPasscode(legacyPass));
 
-    // Al cambiar la contraseña, debe actualizarse a 100.000 iteraciones
-    lock.setPasscode("NuevaClave100k");
-    QVERIFY(lock.verifyPasscode("NuevaClave100k"));
+    // La verificación correcta migra sola a 600.000 iteraciones,
+    // sin pedir cambiar la contraseña
+    {
+        QSettings settings;
+        settings.beginGroup("security");
+        QCOMPARE(settings.value("iterations").toInt(), 600000);
+        settings.endGroup();
+    }
+    QVERIFY(lock.verifyPasscode(legacyPass));
+}
 
-    QSettings settings;
-    settings.beginGroup("security");
-    QCOMPARE(settings.value("iterations").toInt(), 100000);
-    settings.endGroup();
+void TestAppLock::testPersistentFailedAttempts()
+{
+    {
+        AppLock lock;
+        lock.setPasscode("ClaveDePrueba123");
+        QCOMPARE(lock.registerFailedAttempt(), 0);
+        QCOMPARE(lock.registerFailedAttempt(), 0);
+        QVERIFY(lock.registerFailedAttempt() > 0); // tercer fallo: bloqueo
+        QVERIFY(lock.lockoutRemainingSeconds() > 0);
+    }
+    // Una instancia nueva (como reiniciar la app) hereda cuenta y bloqueo
+    {
+        AppLock lock;
+        QCOMPARE(lock.failedAttempts(), 3);
+        QVERIFY(lock.lockoutRemainingSeconds() > 0);
+        lock.clearFailedAttempts();
+        QCOMPARE(lock.failedAttempts(), 0);
+        QCOMPARE(lock.lockoutRemainingSeconds(), 0);
+    }
 }
 
 QTEST_MAIN(TestAppLock)
